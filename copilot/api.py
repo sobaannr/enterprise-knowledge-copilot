@@ -1,31 +1,43 @@
 import json
 import logging
+import re
+import time
+import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
-from fastapi import Depends, FastAPI, HTTPException, Request, Query
-from fastapi.responses import FileResponse, StreamingResponse
-from fastapi.responses import JSONResponse
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from sqlalchemy import select, text
 
 from copilot.actions import decide, proposal_view, save_run, ticket_view
 from copilot.auth import Principal, operator, principal
-from copilot.config import Settings, get_settings
-from copilot.db import Base, make_database
+from copilot.config import DEMO_TOKENS, Settings, get_settings
+from copilot.db import make_database, migrate
 from copilot.gemini import GeminiError
-from copilot.models import AuditEvent, Incident, Proposal, Run, Ticket, utcnow
-from copilot.retrieval import search_documents, visible_documents
 from copilot.memory import context, remember
+from copilot.models import (
+    AuditEvent,
+    ConversationTurn,
+    Incident,
+    OperationMetric,
+    Proposal,
+    Run,
+    Ticket,
+    utcnow,
+)
 from copilot.monitoring import operation
+from copilot.retrieval import search_documents, visible_documents
 from copilot.security import guard_question
-from copilot.models import ConversationTurn, OperationMetric
 from copilot.seed import seed
 from copilot.workflow import aware, build_workflow
 
 logger = logging.getLogger(__name__)
+request_log = logging.getLogger("copilot.request")
+REQUEST_ID = re.compile(r"^[A-Za-z0-9._-]{8,64}$")
 STATIC = Path(__file__).parent / "static"
 
 
@@ -35,9 +47,21 @@ class AnalyzeRequest(BaseModel):
     incident_id: str | None = Field(default=None, max_length=100)
 
 
+NoteText = Annotated[str, Field(min_length=1, max_length=4000)]
+
+
 class DecisionRequest(BaseModel):
     digest: str = Field(min_length=64, max_length=64, pattern=r"^[a-f0-9]+$")
     decision: Literal["approve", "reject"]
+    # Optional operator edits to each ticket's note, keyed by customer ID. Approve only.
+    notes: dict[Annotated[str, Field(max_length=100)], NoteText] | None = Field(default=None, max_length=100)
+
+
+class DocumentRequest(BaseModel):
+    id: str = Field(min_length=2, max_length=60, pattern=r"^[A-Za-z0-9._-]+$")
+    title: str = Field(min_length=2, max_length=300)
+    kind: Literal["product", "support", "incident", "policy"]
+    body: str = Field(min_length=20, max_length=200_000)
 
 
 def database(request: Request):
@@ -47,13 +71,16 @@ def database(request: Request):
 
 def create_app(settings: Settings | None = None):
     settings = settings or get_settings()
-    if settings.admin_token == settings.reader_token:
-        raise ValueError("Operator and analyst tokens must differ")
     engine, sessions = make_database(settings.database_url)
 
     @asynccontextmanager
     async def lifespan(app):
-        Base.metadata.create_all(engine)
+        migrate(engine)
+        if settings.shared_tokens and {settings.admin_token, settings.reader_token} & DEMO_TOKENS:
+            logger.warning(
+                "Using the public demo role tokens. Fine on 127.0.0.1; replace them or create individual "
+                "users (copilot user add) before exposing the service."
+            )
         if settings.seed_demo:
             with sessions() as session:
                 seed(session, settings.tenant)
@@ -69,7 +96,24 @@ def create_app(settings: Settings | None = None):
 
     @app.middleware("http")
     async def headers(request, call_next):
+        supplied = request.headers.get("x-request-id", "")
+        request_id = supplied if REQUEST_ID.match(supplied) else uuid.uuid4().hex
+        request.state.request_id = request_id
+        started = time.perf_counter()
         response = await call_next(request)
+        response.headers["X-Request-ID"] = request_id
+        request_log.info(
+            json.dumps(
+                {
+                    "request_id": request_id,
+                    "method": request.method,
+                    "path": request.url.path,
+                    "status": response.status_code,
+                    "ms": round((time.perf_counter() - started) * 1000, 1),
+                    "actor": getattr(request.state, "actor", None),
+                }
+            )
+        )
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "same-origin"
         response.headers["Content-Security-Policy"] = (
@@ -98,10 +142,10 @@ def create_app(settings: Settings | None = None):
             "role": user.role,
             "tenant": user.tenant,
             "retrieval": settings.retrieval_backend,
-            "rerank": settings.rerank,
             "generation": settings.generation_backend,
             "gemini_configured": bool(settings.gemini_api_key.get_secret_value().strip()),
             "generation_model": settings.gemini_generation_model,
+            "fallback_models": settings.fallback_models(),
             "embedding_model": settings.gemini_embedding_model,
             "gemini_rerank": settings.gemini_rerank,
         }
@@ -115,6 +159,7 @@ def create_app(settings: Settings | None = None):
             {
                 "id": i.id,
                 "title": i.title,
+                "category": i.category,
                 "started_at": aware(i.started_at).isoformat(),
                 "ended_at": aware(i.ended_at).isoformat(),
             }
@@ -148,7 +193,7 @@ def create_app(settings: Settings | None = None):
 
         try:
             guard_question(body.question)
-            with operation(sessions, user, "answer") as metrics:
+            with operation(sessions, user, "answer", settings.run_timeout_seconds) as metrics:
                 cid, incident_id = context(
                     session, user, body.question, body.conversation_id, body.incident_id
                 )
@@ -169,6 +214,19 @@ def create_app(settings: Settings | None = None):
                 503, "Knowledge answer unavailable. Check retrieval and local model configuration."
             ) from None
 
+    @app.post("/api/documents", status_code=201)
+    def add_document(body: DocumentRequest, user: Principal = Depends(operator), session=Depends(database)):
+        """Operator-only text ingestion. Re-posting an ID updates the document and bumps its revision."""
+        from copilot.actions import audit
+        from copilot.ingestion import upsert_document
+        from copilot.security import injection_signals
+
+        result = upsert_document(session, user.tenant, body.id, body.title, body.kind, body.body)
+        signals = injection_signals(f"{body.title}\n{body.body}")
+        audit(session, user, "document.upserted", result["id"], {"revision": result["revision"]})
+        session.commit()
+        return {**result, "quarantined": bool(signals), "signals": signals}
+
     @app.get("/api/sources/{source_id}")
     def source(source_id: str, user: Principal = Depends(principal), session=Depends(database)):
         docs = visible_documents(session, user.tenant, user, document_ids=[source_id])
@@ -186,7 +244,7 @@ def create_app(settings: Settings | None = None):
     @app.post("/api/runs")
     def analyze(body: AnalyzeRequest, user: Principal = Depends(principal), session=Depends(database)):
         guard_question(body.question)
-        with operation(sessions, user, "incident") as metrics:
+        with operation(sessions, user, "incident", settings.run_timeout_seconds) as metrics:
             try:
                 cid, incident_id = context(
                     session, user, body.question, body.conversation_id, body.incident_id
@@ -209,7 +267,10 @@ def create_app(settings: Settings | None = None):
                 return f"event: {kind}\ndata: {json.dumps(value, default=str)}\n\n"
 
             yield event("progress", {"stage": "started", "message": "Resolving incident and access scope"})
-            with operation(sessions, user, "incident_stream") as metrics, sessions() as session:
+            with (
+                operation(sessions, user, "incident_stream", settings.run_timeout_seconds) as metrics,
+                sessions() as session,
+            ):
                 try:
                     guard_question(body.question)
                     cid, incident_id = context(
@@ -270,7 +331,8 @@ def create_app(settings: Settings | None = None):
         if not saved:
             raise HTTPException(404, "Run not found")
         allowed = {d.id for d in visible_documents(session, user.tenant, user)}
-        if any(s["id"] not in allowed for s in saved.result.get("sources", []) if s.get("kind") != "record"):
+        sources = saved.result.get("sources", [])
+        if any(s.get("document_id", s["id"]) not in allowed for s in sources if s.get("kind") != "record"):
             raise HTTPException(403, "Evidence access changed; run a new analysis")
         proposal = session.scalar(
             select(Proposal).where(Proposal.run_id == run_id, Proposal.tenant == user.tenant)
@@ -284,7 +346,7 @@ def create_app(settings: Settings | None = None):
         user: Principal = Depends(operator),
         session=Depends(database),
     ):
-        return decide(session, user, proposal_id, body.digest, body.decision)
+        return decide(session, user, proposal_id, body.digest, body.decision, body.notes)
 
     @app.get("/api/tickets")
     def tickets(user: Principal = Depends(principal), session=Depends(database)):
@@ -381,4 +443,9 @@ def create_app(settings: Settings | None = None):
     return app
 
 
-app = create_app()
+def __getattr__(name):
+    """`copilot.api:app` is created on first access, so importing the module has no side effects."""
+    if name == "app":
+        globals()["app"] = create_app()
+        return globals()["app"]
+    raise AttributeError(name)

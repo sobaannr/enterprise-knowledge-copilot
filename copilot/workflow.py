@@ -3,17 +3,29 @@
 import hashlib
 import json
 import re
+from datetime import UTC, datetime, timedelta
 from time import perf_counter
-from datetime import datetime, timedelta, timezone
 from typing import TypedDict
 
 from langgraph.graph import END, START, StateGraph
 from sqlalchemy import select
 
 from copilot.models import Customer, Impact, Incident, Order, Subscription
-from copilot.retrieval import search_documents, visible_documents
 from copilot.query import decompose_question
-from copilot.security import guard_question
+from copilot.retrieval import search_documents, visible_documents
+from copilot.security import guard_question, injection_signals
+
+RETRIEVED_SOURCE_LIMIT = 4
+ELIGIBLE_TIERS = {"enterprise"}  # POL-12: follow-ups go to active enterprise customers.
+CATEGORY_TERMS = {
+    "authentication": r"\b(login|log.in|saml|sso|sign.in|mfa|authentication)\b",
+    "billing": r"\b(billing|invoices?|charges?|payments?|renewals?)\b",
+    "data": r"\b(exports?|data|csv|sync)\b",
+}
+
+
+def mentioned_categories(question):
+    return [category for category, pattern in CATEGORY_TERMS.items() if re.search(pattern, question, re.I)]
 
 
 def digest(value):
@@ -23,7 +35,34 @@ def digest(value):
 
 
 def aware(value):
-    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value
+
+
+def with_note(draft, note, basis):
+    """Replace the editable note at the start of a draft body; the policy-controlled remainder is kept."""
+    if "note" not in draft or not draft["body"].startswith(draft["note"]):
+        raise ValueError("Draft does not have an editable note")
+    return {**draft, "note": note, "note_basis": basis, "body": note + draft["body"][len(draft["note"]) :]}
+
+
+def retrieved_sources(hits, linked_ids):
+    """Search hits outside the incident's linked documents become supporting, non-authoritative sources."""
+    sources = []
+    for hit in hits:
+        if hit["document_id"] in linked_ids or len(sources) >= RETRIEVED_SOURCE_LIMIT:
+            continue
+        sources.append(
+            {
+                "id": hit["parent_id"],
+                "document_id": hit["document_id"],
+                "title": hit["title"],
+                "kind": hit["kind"],
+                "revision": hit["revision"],
+                "authority": "retrieved",
+                "excerpt": hit["excerpt"],
+            }
+        )
+    return sources
 
 
 def incident_snapshot(session, tenant, incident_id, user=None):
@@ -59,6 +98,7 @@ def incident_snapshot(session, tenant, incident_id, user=None):
                 "subscription_id": subscription.id if subscription else None,
                 "certainty": impact.certainty,
                 "failed_logins": impact.failed_logins,
+                "impact_summary": impact.impact_summary or f"{impact.failed_logins} failed logins",
                 "evidence_id": impact.evidence_id if impact.evidence_id in doc_map else None,
                 "impact_id": impact.id,
                 "orders": [{"id": o.id, "description": o.description, "status": o.status} for o in orders],
@@ -68,6 +108,7 @@ def incident_snapshot(session, tenant, incident_id, user=None):
         "incident": {
             "id": incident.id,
             "title": incident.title,
+            "category": incident.category,
             "started_at": aware(incident.started_at).isoformat(),
             "ended_at": aware(incident.ended_at).isoformat(),
             "report_id": incident.report_id,
@@ -76,11 +117,41 @@ def incident_snapshot(session, tenant, incident_id, user=None):
             "workaround_approved": incident.workaround_approved,
         },
         "documents": [
-            {"id": d.id, "title": d.title, "body": d.body, "revision": d.revision, "kind": d.kind}
+            {
+                "id": d.id,
+                "title": d.title,
+                "body": d.body,
+                "revision": d.revision,
+                "kind": d.kind,
+                "superseded_by": d.superseded_by,
+            }
             for d in docs
         ],
         "customers": customers,
     }
+
+
+def screen_notes(drafts, candidates):
+    """Keep one well-formed note per eligible draft; anything else falls back to the template note."""
+    by_customer, duplicates = {}, set()
+    for note in candidates:
+        if note["customer_id"] in by_customer:
+            duplicates.add(note["customer_id"])
+        by_customer[note["customer_id"]] = note
+    notes, fallbacks = [], {}
+    for draft in drafts:
+        note = by_customer.get(draft["customer_id"])
+        if note is None:
+            fallbacks[draft["customer_id"]] = "missing"
+        elif draft["customer_id"] in duplicates:
+            fallbacks[draft["customer_id"]] = "duplicate"
+        elif not set(note["source_ids"]) <= set(draft["source_ids"]):
+            fallbacks[draft["customer_id"]] = "cited_outside_customer_evidence"
+        elif injection_signals(note["text"]):
+            fallbacks[draft["customer_id"]] = "blocked_pattern"
+        else:
+            notes.append(note)
+    return notes, fallbacks
 
 
 class State(TypedDict, total=False):
@@ -104,28 +175,30 @@ def build_workflow(session, settings, user):
             incident_id = f"{user.tenant}:{match[0].upper()}"
         if incident_id:
             query = query.where(Incident.id == incident_id)
-        elif "last week" in state["question"].lower() and re.search(
-            r"\b(login|saml|sso|sign.in)\b", state["question"], re.I
-        ):
-            today = state["now"].astimezone(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+        elif "last week" in state["question"].lower():
+            today = state["now"].astimezone(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
             monday = today - timedelta(days=today.weekday())
             query = query.where(
-                Incident.started_at >= monday - timedelta(days=7),
-                Incident.started_at < monday,
-                Incident.title.ilike("%login%"),
+                Incident.started_at >= monday - timedelta(days=7), Incident.started_at < monday
             )
+            categories = mentioned_categories(state["question"])
+            if categories:
+                query = query.where(Incident.category.in_(categories))
         else:
             return {
-                "error": "Choose an incident or ask about last week's login incident. "
-                "This workflow supports incident follow-up, not arbitrary business questions."
+                "error": "Choose an incident or ask about a specific incident (for example INC-1042 or last "
+                "week's login incident). This workflow supports incident follow-up, not arbitrary questions."
             }
-        incidents = list(session.scalars(query))
-        if len(incidents) != 1:
+        incidents = list(session.scalars(query.order_by(Incident.started_at)))
+        if len(incidents) > 1:
+            choices = "; ".join(f"{i.id.split(':')[-1]} ({i.title})" for i in incidents)
+            return {"error": f"Several incidents match: {choices}. Select one from the incident list."}
+        if not incidents:
             return {"error": "No unique incident matches. Select a specific incident from the incident list."}
         return {"snapshot": incident_snapshot(session, user.tenant, incidents[0].id, user)}
 
     def decompose(state):
-        return {"subqueries": decompose_question(state["question"], state["snapshot"]["incident"]["id"])}
+        return {"subqueries": decompose_question(state["question"], state["snapshot"]["incident"])}
 
     def retrieve(state):
         return {
@@ -144,7 +217,9 @@ def build_workflow(session, settings, user):
                 "title": d["title"],
                 "kind": d["kind"],
                 "revision": d["revision"],
+                "authority": "linked",
                 "excerpt": d["body"],
+                **({"superseded_by": d["superseded_by"]} if d["superseded_by"] else {}),
             }
             for d in docs.values()
         ]
@@ -163,13 +238,17 @@ def build_workflow(session, settings, user):
         workaround = docs.get(incident["workaround_id"])
         policy = docs.get(incident["policy_id"])
         for d in docs.values():
-            if d["kind"] == "support" and "disabling mfa" in d["body"].lower() and policy and workaround:
+            # Supersession is document metadata, so any incident's linked guidance conflicts are reported.
+            if d["superseded_by"] and policy and workaround:
+                refs = [d["id"]] + [
+                    r for r in [d["superseded_by"], workaround["id"], policy["id"]] if r in docs
+                ]
                 conflicts.append(
                     {
-                        "code": "superseded_security_advice",
-                        "message": "An older support suggestion to disable MFA conflicts with the "
-                        "approved procedure. Use the approved procedure only.",
-                        "source_ids": [d["id"], incident["workaround_id"], policy["id"]],
+                        "code": "superseded_guidance",
+                        "message": f"{d['title']} contains guidance superseded by "
+                        f"{d['superseded_by'].split(':')[-1]}. Use the approved procedure only.",
+                        "source_ids": list(dict.fromkeys(refs)),
                     }
                 )
         affected, suspected, excluded = [], [], []
@@ -181,6 +260,7 @@ def build_workflow(session, settings, user):
                     "title": f"Customer, subscription and impact · {c['name']}",
                     "kind": "record",
                     "revision": None,
+                    "authority": "record",
                     "excerpt": json.dumps(c, sort_keys=True),
                 }
             )
@@ -190,7 +270,7 @@ def build_workflow(session, settings, user):
                 )
                 excluded.append({**c, "reason": "Subscription could not be verified"})
                 continue
-            if c["tier"] != "enterprise" or c["status"] != "active":
+            if c["tier"] not in ELIGIBLE_TIERS or c["status"] != "active":
                 excluded.append({**c, "reason": "Not an active enterprise subscription"})
                 continue
             if c["certainty"] != "confirmed":
@@ -205,8 +285,8 @@ def build_workflow(session, settings, user):
                 source_ids.append(c["evidence_id"])
             findings.append(
                 {
-                    "text": f"{c['name']} is a confirmed affected active enterprise customer, "
-                    f"with {c['failed_logins']} failed logins.",
+                    "text": f"{c['name']} is a confirmed affected active enterprise customer. "
+                    f"Observed impact: {c['impact_summary']}.",
                     "source_ids": source_ids,
                     "basis": "structured_record",
                 }
@@ -221,15 +301,19 @@ def build_workflow(session, settings, user):
                 )
             if can_draft and c["account_manager"] and c["evidence_id"]:
                 refs = source_ids + [incident["report_id"], incident["workaround_id"], incident["policy_id"]]
+                note = (
+                    f"Confirm recovery with {c['name']} following {incident['title']}. "
+                    f"Observed impact: {c['impact_summary']}."
+                )
                 drafts.append(
                     {
                         "customer_id": c["id"],
                         "customer_name": c["name"],
                         "assigned_to": c["account_manager"],
                         "title": f"Follow up: {incident['id'].split(':')[-1]} / {c['name']}",
-                        "body": f"Confirm recovery with {c['name']} following {incident['title']}. "
-                        f"Observed impact: {c['failed_logins']} failed logins.\n\n"
-                        f"Approved procedure:\n{workaround['body']}\n\n"
+                        "note": note,
+                        "note_basis": "template",
+                        "body": f"{note}\n\nApproved procedure:\n{workaround['body']}\n\n"
                         f"Sources: {', '.join(refs)}",
                         "source_ids": refs,
                     }
@@ -238,6 +322,9 @@ def build_workflow(session, settings, user):
             findings.append(
                 {"text": workaround["body"], "source_ids": [workaround["id"]], "basis": "verbatim"}
             )
+        # Retrieval contributes supporting context for the cited answer. It cannot change eligibility,
+        # drafts or the approval evidence digest, which stay bound to the incident's linked records.
+        sources.extend(retrieved_sources(state["evidence"], set(docs)))
         return {
             "result": {
                 "status": "ready" if drafts else "needs_information",
@@ -251,7 +338,6 @@ def build_workflow(session, settings, user):
                 "gaps": gaps,
                 "conflicts": conflicts,
                 "sources": sources,
-                "retrieval_hits": state["evidence"],
                 "subqueries": state["subqueries"],
                 "drafts": drafts,
                 "retrieval_mode": settings.retrieval_backend,
@@ -263,11 +349,21 @@ def build_workflow(session, settings, user):
     def generate(state):
         if settings.generation_backend != "gemini":
             return {}
-        from copilot.gemini import generate_claims
+        from copilot.gemini import generate_incident_answer
 
         result = state["result"]
-        candidate = generate_claims(settings, state["question"], result["sources"])
+        eligible = [
+            {
+                "customer_id": d["customer_id"],
+                "customer_name": d["customer_name"],
+                "account_manager": d["assigned_to"],
+                "allowed_source_ids": d["source_ids"],
+            }
+            for d in result["drafts"]
+        ]
+        candidate = generate_incident_answer(settings, state["question"], result["sources"], eligible)
         result["candidate_claims"] = [c.model_dump() for c in candidate.claims]
+        result["candidate_notes"] = [n.model_dump() for n in candidate.ticket_notes]
         result["answer_mode"] = "gemini"
         return {"result": result}
 
@@ -288,30 +384,55 @@ def build_workflow(session, settings, user):
             "Conflict detection covers the seeded MFA rule only.",
         }
         if settings.generation_backend == "gemini":
-            from copilot.gemini import Claim, verify_claims
+            from copilot import gemini
 
-            claims = [Claim.model_validate(c) for c in result.pop("candidate_claims", [])]
-            accepted, metrics = verify_claims(settings, claims, result["sources"])
+            claims = result.pop("candidate_claims", [])
+            notes, fallbacks = screen_notes(result["drafts"], result.pop("candidate_notes", []))
+            items = [{"type": "answer_claim", **c} for c in claims] + [
+                {"type": "ticket_note", "text": n["text"], "source_ids": n["source_ids"]} for n in notes
+            ]
+            supported = gemini.judge(settings, items, result["sources"])
+            accepted = [
+                {**c, "basis": "gemini_verified"}
+                for c, ok in zip(claims, supported[: len(claims)], strict=True)
+                if ok
+            ]
+            rejected = [i for i, ok in enumerate(supported[: len(claims)]) if not ok]
+            drafts = {d["customer_id"]: d for d in result["drafts"]}
+            for note, ok in zip(notes, supported[len(claims) :], strict=True):
+                if ok:
+                    drafts[note["customer_id"]] = {
+                        **with_note(drafts[note["customer_id"]], note["text"], "gemini_verified"),
+                        "note_source_ids": note["source_ids"],
+                    }
+                else:
+                    fallbacks[note["customer_id"]] = "not_supported_by_cited_sources"
+            for customer_id, reason in fallbacks.items():
+                drafts[customer_id] = {**drafts[customer_id], "note_fallback_reason": reason}
+            result["drafts"] = list(drafts.values())
             result["ai_findings"] = accepted
-            if not claims or metrics["rejected"]:
+            if not claims or rejected:
                 errors.append(
                     "Gemini answer contained unsupported claims or no supported answer; retry analysis."
                 )
-            result["verification"] = {**metrics, "passed": not errors, "errors": errors}
+            result["verification"] = {
+                "accepted": len(accepted),
+                "rejected": len(rejected),
+                "rejected_claim_indices": rejected,
+                "unsupported_claim_rate": len(rejected) / len(claims) if claims else 0,
+                "notes_verified": sum(d.get("note_basis") == "gemini_verified" for d in drafts.values()),
+                "notes_fallback": fallbacks,
+                "method": "Citation membership plus a separate Gemini support check of answer claims and "
+                "AI-written ticket notes. Unsupported notes fall back to the deterministic template.",
+                "limitations": "The second model can miss unsupported claims; this is not proof of truth. "
+                "Retrieved passages are supporting context and cannot change eligibility or drafts.",
+                "passed": not errors,
+                "errors": errors,
+            }
         if errors:
             result["drafts"] = []
             result["status"] = "verification_failed"
             result["summary"] = "Verification needs attention. No actionable proposal was saved."
-        return {"result": result}
-
-    def plan_actions(state):
-        result = state["result"]
-        if settings.generation_backend == "gemini" and result["drafts"]:
-            from copilot.gemini import plan_followups
-
-            result["action_plan"] = plan_followups(
-                settings, state["question"], result["incident"]["id"], result["drafts"]
-            )
         return {"result": result}
 
     def clarify(state):
@@ -335,7 +456,6 @@ def build_workflow(session, settings, user):
         ("synthesize", synthesize),
         ("generate", generate),
         ("verify", verify),
-        ("plan_actions", plan_actions),
         ("clarify", clarify),
     ]:
 
@@ -359,7 +479,6 @@ def build_workflow(session, settings, user):
     graph.add_edge("retrieve", "synthesize")
     graph.add_edge("synthesize", "generate")
     graph.add_edge("generate", "verify")
-    graph.add_edge("verify", "plan_actions")
-    graph.add_edge("plan_actions", END)
+    graph.add_edge("verify", END)
     graph.add_edge("clarify", END)
     return graph.compile()

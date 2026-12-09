@@ -1,5 +1,9 @@
-from sqlalchemy import create_engine, event
+from pathlib import Path
+
+from sqlalchemy import create_engine, event, inspect
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
+
+MIGRATIONS = Path(__file__).parent / "migrations"
 
 
 class Base(DeclarativeBase):
@@ -17,3 +21,18 @@ def make_database(url: str):
             connection.execute("PRAGMA journal_mode=WAL")
 
     return engine, sessionmaker(engine, expire_on_commit=False)
+
+
+def migrate(engine, revision="head"):
+    """Apply versioned migrations. Databases created by the old create_all are stamped as the baseline."""
+    from alembic import command
+    from alembic.config import Config
+
+    config = Config()
+    config.set_main_option("script_location", str(MIGRATIONS))
+    with engine.begin() as connection:
+        config.attributes["connection"] = connection
+        tables = set(inspect(connection).get_table_names())
+        if "documents" in tables and "alembic_version" not in tables:
+            command.stamp(config, "0001")
+        command.upgrade(config, revision)

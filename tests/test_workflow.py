@@ -16,7 +16,8 @@ def test_evidence_and_approval_boundary(client, admin):
     assert {c["name"] for c in result["affected_customers"]} == {"Northstar Analytics", "Atlas Logistics"}
     assert len(result["drafts"]) == 2
     assert result["verification"]["passed"]
-    assert result["conflicts"][0]["code"] == "superseded_security_advice"
+    assert result["conflicts"][0]["code"] == "superseded_guidance"
+    assert result["conflicts"][0]["source_ids"][:2] == ["acme:SUP-441", "acme:KB-208"]
     assert "Meridian Health" in result["gaps"][0]["message"]
     assert result["excluded_customers"][0]["name"] == "Cedar Labs"
     source_ids = {source["id"] for source in result["sources"]}

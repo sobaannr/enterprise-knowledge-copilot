@@ -1,23 +1,31 @@
 """Content-free operation metrics. Prices are user configured, never guessed."""
 
+import logging
+import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 from time import perf_counter
-import logging
+
 from copilot.models import OperationMetric
 
 active = ContextVar("operation_metrics", default=None)
 
 
-def provider_attempt(method, status, elapsed):
+def provider_attempt(method, status, elapsed, model=None):
     trace = active.get()
     if trace is not None:
         trace.setdefault("provider_attempts", []).append(
-            {"method": method, "status": status, "latency_ms": round(elapsed * 1000, 2)}
+            {"method": method, "model": model, "status": status, "latency_ms": round(elapsed * 1000, 2)}
         )
 
 
-def provider_usage(settings, method, body, elapsed, attempts=1):
+def model_fallback(failed, next_model):
+    trace = active.get()
+    if trace is not None:
+        trace.setdefault("model_fallbacks", []).append({"from": failed, "to": next_model})
+
+
+def provider_usage(settings, method, body, elapsed, attempts=1, model=None):
     trace = active.get()
     if trace is None:
         return
@@ -45,6 +53,7 @@ def provider_usage(settings, method, body, elapsed, attempts=1):
     trace["provider_calls"].append(
         {
             "method": method,
+            "model": model,
             "latency_ms": round(elapsed * 1000, 2),
             "attempts": attempts,
             "input_tokens": inputs,
@@ -55,9 +64,12 @@ def provider_usage(settings, method, body, elapsed, attempts=1):
 
 
 @contextmanager
-def operation(sessions, user, name):
+def operation(sessions, user, name, timeout_seconds=None):
+    from copilot.gemini import deadline
+
     data = {"provider_calls": [], "status": "ok"}
     token = active.set(data)
+    budget = deadline.set(time.monotonic() + timeout_seconds if timeout_seconds else None)
     started = perf_counter()
     try:
         yield data
@@ -65,6 +77,7 @@ def operation(sessions, user, name):
         data["status"] = "error"
         raise
     finally:
+        deadline.reset(budget)
         active.reset(token)
         data["latency_ms"] = round((perf_counter() - started) * 1000, 2)
         calls = data["provider_calls"]

@@ -15,6 +15,20 @@ jobs:
         with:
           python-version: '3.12'
       - run: pip install -c requirements.lock -e '.[test]'
-      - run: ruff check copilot tests
+      - run: ruff check .
+      - run: ruff format --check .
       - run: pytest -q
-      - run: copilot seed && copilot evaluate --offline
+      - name: Offline evaluation gate
+        run: copilot migrate && copilot seed && copilot evaluate --offline
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t waypoint:ci .
+      - name: Container starts and serves health checks
+        run: |
+          docker run -d --name waypoint -p 8000:8000 \
+            -e COPILOT_RETRIEVAL_BACKEND=local -e COPILOT_GENERATION_BACKEND=extractive waypoint:ci
+          for i in $(seq 1 30); do curl -fs http://127.0.0.1:8000/health && exit 0; sleep 2; done
+          docker logs waypoint; exit 1

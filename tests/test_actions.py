@@ -115,6 +115,37 @@ def test_cross_tenant_cannot_decide(client, app, admin):
                 proposal["digest"],
                 "approve",
             )
-            assert False, "Cross-tenant decision succeeded"
+            raise AssertionError("Cross-tenant decision succeeded")
         except HTTPException as exc:
             assert exc.status_code == 404
+
+
+def test_note_edits_change_only_the_note_and_keep_retries_idempotent(client, admin):
+    result = analyze(client, admin)
+    proposal = result["proposal"]
+    original = {d["customer_id"]: d for d in result["drafts"]}
+    assert all(d["note_basis"] == "template" for d in original.values())
+    url = f"/api/proposals/{proposal['id']}/decision"
+    bad = [
+        {"notes": {"acme:cedar": "Not in this proposal"}},
+        {"notes": {"acme:atlas": "x"}, "decision": "reject"},
+        {"notes": {"acme:atlas": ""}},
+    ]
+    for change in bad:
+        body = {"digest": proposal["digest"], "decision": "approve", **change}
+        assert client.post(url, headers=admin, json=body).status_code == 422, change
+    edit = {"acme:northstar": "  Escalate to Maya before Friday.  "}
+    first = approve(client, admin, proposal, notes=edit)
+    assert first.status_code == 200, first.text
+    tickets = {t["customer_id"]: t for t in first.json()["tickets"]}
+    northstar, atlas = tickets["acme:northstar"], tickets["acme:atlas"]
+    suffix = original["acme:northstar"]["body"][len(original["acme:northstar"]["note"]) :]
+    assert northstar["body"] == "Escalate to Maya before Friday." + suffix
+    assert atlas["body"] == original["acme:atlas"]["body"]
+    assert northstar["title"] == original["acme:northstar"]["title"]
+    receipt = first.json()["proposal"]
+    assert receipt["digest"] != proposal["digest"]
+    assert receipt["payload"]["reviewed_digest"] == proposal["digest"]
+    # A network retry with the digest the operator reviewed returns the same receipt.
+    assert approve(client, admin, proposal, notes=edit).json() == first.json()
+    assert approve(client, admin, receipt).json() == first.json()

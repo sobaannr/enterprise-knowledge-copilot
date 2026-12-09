@@ -5,6 +5,12 @@ from copilot.api import create_app
 from copilot.config import Settings
 
 
+@pytest.fixture(autouse=True)
+def fresh_model_cooldowns(monkeypatch):
+    """Model cooldowns are process-wide; each test starts with every model available."""
+    monkeypatch.setattr("copilot.gemini._cooling", {})
+
+
 @pytest.fixture
 def app(tmp_path):
     return create_app(
@@ -14,7 +20,6 @@ def app(tmp_path):
             admin_token="test-admin-token-123",
             reader_token="test-reader-token-123",
             retrieval_backend="local",
-            rerank=False,
             generation_backend="extractive",
             _env_file=None,
         )

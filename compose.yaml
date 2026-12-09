@@ -12,7 +12,9 @@ services:
       COPILOT_GENERATION_BACKEND: ${COPILOT_GENERATION_BACKEND:-gemini}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       GEMINI_GENERATION_MODEL: ${GEMINI_GENERATION_MODEL:-gemini-3.8-flash}
+      GEMINI_FALLBACK_MODELS: ${GEMINI_FALLBACK_MODELS:-gemini-3.5-flash}
       GEMINI_EMBEDDING_MODEL: ${GEMINI_EMBEDDING_MODEL:-gemini-embedding-001}
+      COPILOT_ENVIRONMENT: ${COPILOT_ENVIRONMENT:-development}
     depends_on:
       postgres:
         condition: service_healthy

@@ -1,50 +1,66 @@
-# API examples
+# API
 
-The examples use curl syntax. Supply your own token and replace IDs/digests from actual responses.
+Every `/api/*` route needs `Authorization: Bearer <token>`: a personal token from `copilot user add`, or a shared role token in development. `/health` and the static UI are public. Every response carries `X-Request-ID`, which echoes a valid supplied ID. Interactive docs are at `/docs`, and the schema at `/openapi.json`.
 
 ```shell
-curl http://127.0.0.1:8000/api/incidents -H "Authorization: Bearer demo-reader-change-me"
-
 curl http://127.0.0.1:8000/api/runs \
-  -H "Authorization: Bearer demo-reader-change-me" \
-  -H "Content-Type: application/json" \
-  -d '{"question":"Which enterprise customers were affected by last week\u0027s login incident?","incident_id":"acme:INC-1042"}'
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"question":"Which enterprise customers were affected by the billing incident?","incident_id":"acme:INC-1057"}'
 
 curl http://127.0.0.1:8000/api/proposals/PROPOSAL_ID/decision \
-  -H "Authorization: Bearer demo-admin-change-me" \
-  -H "Content-Type: application/json" \
-  -d '{"digest":"EXACT_64_CHARACTER_DIGEST_FROM_PROPOSAL","decision":"approve"}'
+  -H "Authorization: Bearer $OPERATOR_TOKEN" -H "Content-Type: application/json" \
+  -d '{"digest":"EXACT_DIGEST_FROM_PROPOSAL","decision":"approve","notes":{"acme:orbit":"Confirm the duplicate charge was refunded."}}'
+
+curl http://127.0.0.1:8000/api/documents \
+  -H "Authorization: Bearer $OPERATOR_TOKEN" -H "Content-Type: application/json" \
+  -d '{"id":"KB-600","title":"Export retry guide","kind":"support","body":"If scheduled exports are delayed, rerun them after the queue drains."}'
 ```
 
-`POST /api/runs/stream` accepts the same JSON as `/api/runs` and returns SSE `progress`, `result`, and `error` events. Only the terminal `result` contains findings; a stream error does not imply any tickets were created. Analyses produce drafts only.
-
-| Endpoint | Authorization | Behavior |
+| Endpoint | Role | Behaviour |
 |---|---|---|
-| `GET /health` | Public | SQL connectivity and selected retrieval mode |
-| `GET /api/me` | Analyst/operator | Current role, tenant, retrieval settings |
-| `GET /api/incidents` | Analyst/operator | Incident selector |
-| `GET /api/search?q=...` | Analyst/operator | Scoped parent contexts with child matches; optional kinds/document_ids/min_revision filters |
-| `POST /api/answers` | Analyst/operator | Gemini answer with citations and a separate support check |
-| `GET /api/sources/{id}` | Analyst/operator | Current visible document |
-| `POST /api/runs` | Analyst/operator | Analyze and persist a proposal |
-| `POST /api/runs/stream` | Analyst/operator | Stream bounded workflow progress |
-| `GET /api/runs/{id}` | Analyst/operator | Owned saved evidence snapshot; current document-access recheck |
-| `POST /api/proposals/{id}/decision` | Operator | Approve exact digest and execute, or reject |
-| `GET /api/tickets` | Analyst/operator | Local ticket ledger |
-| `GET /api/audit` | Operator | Most recent 200 audit events |
+| `GET /health` | Public | Database connectivity and retrieval backend |
+| `GET /api/me` | Any | Actor, role, tenant, backends, generation, fallback and embedding models. Never keys |
+| `GET /api/incidents` | Any | Incidents with category and time window |
+| `GET /api/search?q=` | Any | Parent contexts with child matches. Filters: repeated `kinds`, repeated `document_ids`, `min_revision` |
+| `POST /api/answers` | Any | Cited knowledge answer with a separate support check |
+| `GET /api/sources/{id}` | Any | Current visible, non-quarantined document |
+| `POST /api/documents` | Operator | Create or revise a text document. Returns `id`, `revision`, `quarantined` and `signals` |
+| `POST /api/runs` | Any | Investigate an incident and save a reviewable proposal |
+| `POST /api/runs/stream` | Any | Same, as SSE `progress`, `result` and `error` events |
+| `GET /api/runs/{id}` | Owner | Saved result; source access is rechecked |
+| `POST /api/proposals/{id}/decision` | Operator | Approve (optionally with `notes`) or reject an exact digest |
+| `GET /api/tickets` | Any | Ticket ledger entries whose evidence is still readable |
+| `GET /api/audit` | Operator | Latest 200 audit events |
+| `GET /api/conversations/{id}` | Owner | Up to 100 user turns |
+| `GET /api/metrics` | Operator | Count, p50/p95, error rate and the latest 200 operations (stages, provider attempts, fallbacks, degraded stages, cost) |
 
-The decision endpoint accepts `approve` or `reject`. It returns HTTP 409 for stale, expired, altered, or incompatible already-decided proposals. Retrying an already executed approval returns a successful receipt. Invalid credentials return 401; insufficient role returns 403; out-of-scope resources return 404.
+## Investigation result
 
-Approval and execution are one transaction for this local ledger. There is no separate endpoint an agent can use to skip approval. `/health` is a liveness/SQL check; it does not confirm the OpenSearch index or model downloads are ready.
+The `result` event, or the `/api/runs` body, contains:
 
-## Conversation and monitoring APIs
+- `summary`, `findings`, `gaps` and `conflicts` (each with a `code`, such as `superseded_guidance`);
+- `sources`, each with an `authority` of `linked`, `record` or `retrieved`, plus `superseded_by` where relevant;
+- `ai_findings`, the verified Gemini claims;
+- `drafts`, each with `note`, `note_basis` (`gemini_verified`, `template` or `operator_edited`) and, where relevant, `note_fallback_reason`;
+- `verification` (`passed`, `accepted`, `rejected`, `notes_verified`, `notes_fallback`);
+- `proposal` (`id`, `digest`, `expires_at`) and `conversation_id`.
 
-`POST /api/runs`, `/api/runs/stream`, and `/api/answers` accept `conversation_id` and return it. Omit it to start a conversation. The incident UI passes the ID automatically until New conversation or a refresh.
+An ambiguous or unresolvable question returns `status: "needs_information"` with a summary listing the matching incidents, and no proposal. Analyses only prepare drafts; there is no endpoint that skips approval.
 
-```json
-{"question":"Prepare follow-ups for those customers","conversation_id":"ID_FROM_PREVIOUS_RESPONSE"}
-```
+## Decisions
 
-`GET /api/conversations/{id}` is tenant/actor scoped and returns up to 100 user turns. `GET /api/metrics` is operator-only and returns count, p50_ms, p95_ms, error_rate and the latest 200 detailed operation records. Unknown costs are JSON null.
+`decision` is `approve` or `reject`. On approve, `notes` maps customer IDs to replacement note text of 1 to 4000 characters. Only the note changes; the procedure, sources, title and assignee are fixed. The digest is recomputed and `reviewed_digest` keeps the one the operator reviewed, so a retry with either returns the same receipt. Notes for customers outside the proposal, or notes sent with `reject`, return 422.
 
-A filtered search example is `/api/search?q=SAML&kinds=product&document_ids=acme:KB-208&min_revision=1`. Repeat kinds/document_ids for multiple allowed values. These filters narrow server-authorized documents; they cannot grant access.
+## Errors
+
+| Status | Meaning |
+|---|---|
+| 401 | Missing or invalid token |
+| 403 | Wrong role or no access |
+| 404 | Resource not visible to you |
+| 409 | Proposal changed, expired, stale or already decided differently |
+| 422 | Request validation error |
+| 400 | Detected malicious question |
+| 503 | Provider or retrieval failure. The message is sanitised, for example a quota reset time |
+
+Once an SSE stream starts, errors arrive as `error` events and no tickets are created.
