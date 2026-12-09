@@ -86,9 +86,9 @@ These are synthetic labels written alongside the seed corpus, not a production b
 .\.venv\Scripts\python -m ruff format --check .
 ```
 
-76 tests (75 pass, and one replay test waits for a live recording). They run real SQLite transactions, Alembic migrations (including an upgrade of a pre-Alembic database), real FAISS search, the MCP stdio catalogue and the CLI. Gemini is mocked at the HTTP boundary. CI runs lint, tests and the offline evaluation gate, then builds the Docker image and waits for `/health`.
+76 tests, all passing. They run real SQLite transactions, Alembic migrations (including an upgrade of a pre-Alembic database), real FAISS search, the MCP stdio catalogue and the CLI. Gemini is mocked at the HTTP boundary. CI runs lint, tests and the offline evaluation gate, then builds the Docker image and waits for `/health`.
 
-`scripts/record_cassette.py` records one real investigation against Gemini, and `tests/test_cassette.py` replays it strictly (same calls, models and batch sizes, in order). This proves the prompts, schemas and parsers accept real model output, not only scripted mocks. See [live status](#live-gemini-status) for why no recording is committed yet.
+`scripts/record_cassette.py` records one real investigation against Gemini, and `tests/test_cassette.py` replays it strictly (same calls, models and batch sizes, in order). This proves the prompts, schemas and parsers accept real model output, not only scripted mocks. The committed recording comes from the successful live run described below; re-record it whenever prompts or schemas change.
 
 ## Architecture at a glance
 
@@ -108,13 +108,19 @@ Stack: FastAPI, LangGraph, SQLAlchemy 2 + Alembic (SQLite or PostgreSQL), Gemini
 
 ## Live Gemini status
 
-This is an honest record from 7 December 2026, using a free-tier key:
+**A complete live investigation succeeded on 9 December 2026** with a free-tier key and is committed as `tests/cassettes/incident_live.json`:
 
-- **Embeddings** (`gemini-embedding-001`) work.
+- `gemini-3.8-flash` timed out, so Waypoint fell back to `gemini-3.5-flash` and cooled the primary down.
+- Rewrite, embeddings, rerank, the answer with notes, and verification all succeeded: 5 claims accepted and 0 rejected, and both ticket notes AI-written and verified.
+- The notes address each account manager by name, cite that customer's failed-login count, and one flags the superseded MFA advice.
+
+Getting there took two days. On 7 December:
+
+- **Embeddings** (`gemini-embedding-001`) worked throughout.
 - **`gemini-3.8-flash`** returned 503s, then timed out, then reported its free-tier limit of 20 generate requests per day as used up.
 - **`gemini-3.5-flash`** at first rejected the answer and verification schemas with HTTP 400 ("too many states"). Waypoint now sends the model a structure-only schema and enforces every length and count limit locally.
 
-With that fix and automatic fallback, a live run completed the rewrite, rerank and the cited answer with ticket notes on 3.5-flash. The final verification call then hit a 503, and later the same daily quota, so the run failed closed as designed. A complete live run end to end is therefore **not yet recorded**. When quota resets, run `python scripts/record_cassette.py` and commit `tests/cassettes/incident_live.json`.
+With that fix and automatic fallback, a live run on 7 December got as far as the cited answer with ticket notes. The final verification call then hit a 503, and later the daily quota, so the run failed closed as designed. After the quota reset, the full run succeeded.
 
 One investigation uses up to four generate calls (rewrite, rerank, answer, verify), so a free-tier model allows roughly five investigations a day. Configure `GEMINI_FALLBACK_MODELS` to add capacity.
 

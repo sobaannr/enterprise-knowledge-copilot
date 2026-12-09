@@ -2,7 +2,7 @@
 
 ## Automated (9 December 2026)
 
-There are 76 tests on Python 3.12 / Windows: 75 pass, and 1 (the live-cassette replay) is skipped until a recording exists. `ruff check` and `ruff format --check` are clean. CI also builds the Docker image and probes `/health`.
+There are 76 tests on Python 3.12 / Windows, all passing, including the strict replay of a real Gemini run. `ruff check` and `ruff format --check` are clean. CI also builds the Docker image and probes `/health`.
 
 | Area | What is exercised |
 |---|---|
@@ -15,7 +15,7 @@ There are 76 tests on Python 3.12 / Windows: 75 pass, and 1 (the live-cassette r
 | Security and memory | Injection queries and documents, quarantine, conversation ownership, back-reference parsing |
 | Interfaces | CLI end to end, MCP stdio tool list, SSE ordering |
 
-`tests/test_cassette.py` was itself checked by generating a temporary cassette from a scripted responder, including a fallback, replaying it, and deleting it.
+`tests/test_cassette.py` replays the real recording from 9 December (below) in strict order: methods, models, batch sizes, verification counts and note basis must all match.
 
 ## Offline evaluation
 
@@ -43,7 +43,20 @@ The UI was checked against a scratch SQLite database in offline mode:
 - operator upload, both clean and quarantined;
 - Monitoring and Activity panels.
 
-## Live Gemini (7 December 2026, free-tier key)
+## Live Gemini (free-tier key)
+
+### 9 December 2026: full run succeeded
+
+The default incident question ran end to end and was recorded as `tests/cassettes/incident_live.json`.
+
+| Step | Result |
+|---|---|
+| `gemini-3.8-flash` (primary) | Timed out, so the run fell back to `gemini-3.5-flash` and the primary cooled down |
+| Query rewrite, embeddings (17 + 4 texts), rerank | Succeeded |
+| Cited answer + ticket notes | 5 claims; notes for Atlas and Northstar addressed to their account managers, citing each customer's failed-login count |
+| Verification | 7 verdicts, all supported: 5 claims accepted, 0 rejected, 2 notes verified, no fallbacks |
+
+### 7 December 2026: attempts that drove fixes
 
 | Call | Result |
 |---|---|
@@ -52,7 +65,7 @@ The UI was checked against a scratch SQLite database in offline mode:
 | `gemini-3.5-flash` answer and verification schemas | 400 "too many states", fixed by sending structure-only schemas |
 | `gemini-3.5-flash` after the fix | Rewrite, rerank and the cited answer with ticket notes succeeded. The verification call then got 503, and later the daily limit |
 
-Each failure led to a code change: fallback on 429 and timeouts, model cooldown, RetryInfo handling, and wire schemas. All are covered by tests. No complete live run end to end has been recorded yet; run `python scripts/record_cassette.py` after the quota resets.
+Each failure led to a code change: fallback on 429 and timeouts, model cooldown, RetryInfo handling, and wire schemas. All are covered by tests, and those fixes are what made the 9 December run succeed.
 
 ## Not validated here
 

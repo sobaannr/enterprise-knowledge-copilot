@@ -27,8 +27,15 @@ CASSETTE = ROOT / "tests" / "cassettes" / "incident_live.json"
 
 
 def rounded(body):
+    """Shrink a response for storage: round vectors and drop opaque thought signatures.
+
+    Signatures are large base64 blobs the pipeline never reads; they can also trip secret scanners.
+    """
     for embedding in body.get("embeddings", []):
         embedding["values"] = [round(v, 6) for v in embedding["values"]]
+    for candidate in body.get("candidates", []):
+        for part in candidate.get("content", {}).get("parts", []):
+            part.pop("thoughtSignature", None)
     return body
 
 
