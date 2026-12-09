@@ -3,12 +3,14 @@
 import re
 
 
-def decompose_question(question, incident_id=None):
-    if incident_id:
+def decompose_question(question, incident=None):
+    """Incident questions get three fixed information needs built from the incident's own title."""
+    if incident:
+        label = f"{incident['id'].split(':')[-1]} {incident['title']}"
         return [
-            f"{incident_id} login incident confirmed and suspected customer impact",
-            f"{incident_id} approved SAML workaround recovery procedure",
-            f"{incident_id} customer follow-up policy account manager approval",
+            f"{label} confirmed and suspected customer impact",
+            f"{label} approved workaround recovery procedure",
+            f"{label} customer follow-up policy account manager approval",
         ]
     parts = re.split(
         r"[?;]+|,\s*(?=(?:what|which|how|can)\b)|\band\s+(?=(?:what|which|how|can)\b)", question, flags=re.I

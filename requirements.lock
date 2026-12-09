@@ -1,4 +1,5 @@
 # Tested core/test dependency snapshot (Python 3.12). Use as pip constraints.
+alembic==1.20.1
 annotated-doc==0.0.5
 annotated-types==0.8.0
 anyio==4.15.1
@@ -15,29 +16,28 @@ faiss-cpu==1.15.1
 fastapi==0.141.1
 grpcio==1.84.0
 h11==0.16.0
-httpcore==1.0.9
 httpcore2==2.13.1
+httpcore==1.0.9
 httptools==0.8.0
-httpx==0.28.1
 httpx-sse==0.4.3
 httpx2==2.13.1
+httpx==0.28.1
 idna==3.20
 iniconfig==2.3.0
 jsonpatch==1.33
 jsonpointer==3.1.1
-jsonschema==4.26.0
 jsonschema-specifications==2025.9.1
+jsonschema==4.26.0
 langchain-core==1.6.5
 langchain-protocol==0.0.19
-langgraph==1.2.12
 langgraph-checkpoint==4.2.0
 langgraph-prebuilt==1.1.0
 langgraph-sdk==0.4.5
+langgraph==1.2.12
 langsmith==0.14.1
+Mako==1.4.3
 mcp==1.30.0
 numpy==2.5.3
-opensearch-protobufs==1.2.0
-opensearch-py==3.2.0
 orjson==3.12.0
 ormsgpack==1.12.2
 packaging==26.3
@@ -46,11 +46,11 @@ pdfplumber==0.11.10
 pillow==12.3.0
 pluggy==1.6.0
 protobuf==7.36.2
-psycopg==3.3.6
 psycopg-binary==3.3.6
+psycopg==3.3.6
 pycparser==3.0
-pydantic==2.13.5
 pydantic-settings==2.15.0
+pydantic==2.13.5
 pydantic_core==2.46.5
 Pygments==2.21.0
 PyJWT==2.15.0
@@ -62,8 +62,8 @@ python-multipart==0.0.32
 pywin32==312; sys_platform == 'win32'
 PyYAML==6.0.3
 referencing==0.37.0
-requests==2.34.2
 requests-toolbelt==1.0.0
+requests==2.34.2
 rpds-py==2026.6.3
 ruff==0.16.9
 six==1.17.0

@@ -13,7 +13,7 @@ You do **not** need a database account, PostgreSQL installation, Docker, a GPU, 
 Run **`run.cmd`** from the project root, or press **F5**. Both launch:
 
 ```text
-python -m uvicorn copilot.api:app --host 127.0.0.1 --port 8000
+python -m uvicorn copilot.api:create_app --factory --host 127.0.0.1 --port 8000
 ```
 
 `copilot/api.py` defines the FastAPI application. Uvicorn serves it and the browser interface. Do not run individual modules such as `gemini.py` or `workflow.py`, and do not double-click `index.html`: those files need the running API.
@@ -39,40 +39,36 @@ Run one server at a time. If port 8000 is busy, stop the previous terminal/debug
 
 ## What happens to the database?
 
-SQLite stores everything in **`copilot.db`** in this folder. The app creates its tables and inserts fictional customer, subscription, incident and document records automatically. It also stores saved analyses, approval decisions, tickets, audit events and cached Gemini embeddings. You do not run SQL manually. Restarting preserves these records.
+SQLite stores everything in **`copilot.db`** in this folder. The app migrates its schema and inserts fictional customer, subscription, incident and document records automatically. It also stores saved analyses, approval decisions, tickets, audit events and cached Gemini embeddings. You do not run SQL manually. Restarting preserves these records.
 
 The old `demo` wording describes this fictional dataset and shared development credentials. It does not mean Gemini is mocked in the running app. The UI now shows a single **Sample data** badge. Automated tests do mock Gemini so running tests does not spend quota.
 
 ## API model configuration
 
-The initial `gemini-2.5-flash` request was rejected by Google's API as unavailable to new users. The error explicitly recommended `gemini-3.8-flash`, so the current configuration uses that model. `gemini-embedding-001` remains the embedding model. Model access/quota can vary; configuration is editable without changing code.
+`GEMINI_GENERATION_MODEL` (default `gemini-3.8-flash`) is tried first. If it is missing, overloaded, times out or is out of quota, Waypoint switches to `GEMINI_FALLBACK_MODELS` (default `gemini-3.5-flash`) and says so in Monitoring. `gemini-embedding-001` is the embedding model. Model access and quota vary by account; change models in `.env` without touching code.
 
-For a hidden-key diagnostic:
+For a diagnostic that never shows your key:
 
 ```powershell
 .\.venv\Scripts\python -m copilot.cli doctor --live
 ```
 
-This makes two small Gemini API requests. For local checks without external requests:
+This makes two small Gemini requests and reports which model answered. For local checks without external requests:
 
 ```powershell
 .\.venv\Scripts\python -m copilot.cli doctor
 .\.venv\Scripts\python -m pytest -q
 ```
 
-The first investigation is slower while embeddings are created. A full incident run makes around five generation calls plus uncached embedding calls. A rate-limit error means wait and check your Google project quota; repeating quickly can make the limit worse. No free-tier guarantee is made by this application.
+The first investigation is slower while embeddings are created. A full incident run makes up to four generate calls (rewrite, rerank, answer and verify), plus any uncached embedding calls. On a free-tier key each model allows about 20 generate requests a day. When that limit is reached, the error tells you roughly when it resets.
 
-For the portfolio recording, use [the recording guide](docs/recording-guide.md).
-
-## Earlier live API check
-
-The key and embedding endpoint were verified. Generation returned HTTP 503 during the live check, explicitly reporting temporary high demand. The app can be started, but successful answer generation still depends on provider availability. Run the live doctor check before recording; the UI reports a provider failure without creating tickets.
+For the portfolio recording, use [the recording guide](docs/recording-guide.md). The latest live check is recorded in [docs/verification.md](docs/verification.md).
 
 ## Conversation history and monitoring
 
-Restart with `.\run.cmd`; new memory, document-permission and monitoring tables initialize automatically. No database recreation is needed. The incident view now keeps conversation context within the browser tab. Try “Prepare follow-ups for those customers,” then use New conversation to clear the context pointer. Open Monitoring as the operator for latency, verification signals and cost estimates. Costs remain Unknown until usage and your configured prices are available.
+Restart with `.\run.cmd`. Database migrations run automatically and keep your existing records, so no database recreation is needed. The incident view now keeps conversation context within the browser tab. Try “Prepare follow-ups for those customers,” then use New conversation to clear the context pointer. Open Monitoring as the operator for latency, verification signals and cost estimates. Costs remain Unknown until usage and your configured prices are available.
 
-The README now documents all 15 requested capabilities, exact implementation scope, configuration, ingestion/OCR, permissions, APIs, MCP, Docker, evaluation and limitations. Run the reproducible offline evaluation with:
+Run the reproducible offline evaluation with:
 
 ```powershell
 .\.venv\Scripts\python -m copilot.cli evaluate --offline --output reports/evaluation.json

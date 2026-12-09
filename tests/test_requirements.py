@@ -1,12 +1,14 @@
-import pytest
 from types import SimpleNamespace
 from unittest.mock import patch
-from copilot.models import Document, DocumentAccess
-from copilot.chunking import parent_metadata
-from copilot.retrieval import chunk_text
-from copilot.ingestion import extract_file
-from copilot.monitoring import operation, provider_usage
+
+import pytest
+
 from copilot.auth import Principal
+from copilot.chunking import parent_metadata
+from copilot.ingestion import extract_file
+from copilot.models import Document, DocumentAccess
+from copilot.monitoring import operation, provider_usage
+from copilot.retrieval import chunk_text
 
 
 def test_parent_contains_every_child():
@@ -164,6 +166,8 @@ def test_pdf_text_first_and_ocr(tmp_path):
         ):
             text, stats = extract_file(tmp_path / "file.pdf", ocr=True)
             assert "Recovered scan content" in text and stats["ocr_pages"] == [1]
-        with patch.dict(sys.modules, {"pytesseract": SimpleNamespace(image_to_string=lambda image: "")}):
-            with pytest.raises(ValueError, match="No text"):
-                extract_file(tmp_path / "file.pdf", ocr=True)
+        with (
+            patch.dict(sys.modules, {"pytesseract": SimpleNamespace(image_to_string=lambda image: "")}),
+            pytest.raises(ValueError, match="No text"),
+        ):
+            extract_file(tmp_path / "file.pdf", ocr=True)

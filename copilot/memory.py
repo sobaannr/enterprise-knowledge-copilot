@@ -1,9 +1,14 @@
 """Owned conversation pointers; historical answers never become current evidence."""
 
 import re
+
 from fastapi import HTTPException
 from sqlalchemy import select
+
 from copilot.models import Conversation, ConversationTurn
+
+# Back-references to the conversation's incident: "those customers", "the same incident", "...for it?".
+REFERENCE = r"\b(those|these|them|the same|same incident|that incident|this incident)\b|\bit\W*$"
 
 
 def context(session, user, question, conversation_id=None, incident_id=None):
@@ -29,9 +34,14 @@ def context(session, user, question, conversation_id=None, incident_id=None):
             .limit(5)
         )
     )
-    if not incident_id and not re.search(r"\bINC-\d+\b|last week", question, re.I):
-        if re.search(r"\b(it|that|same|these|them|those)\b", question, re.I):
-            incident_id = next((t.incident_id for t in turns if t.incident_id), None)
+    # Only short pronoun-led follow-ups reuse the previous incident ("prepare follow-ups for those
+    # customers"); a bare "that" inside a longer new question is not treated as a back-reference.
+    if (
+        not incident_id
+        and not re.search(r"\bINC-\d+\b|last week", question, re.I)
+        and re.search(REFERENCE, question, re.I)
+    ):
+        incident_id = next((t.incident_id for t in turns if t.incident_id), None)
     return conversation.id, incident_id
 
 

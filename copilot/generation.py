@@ -40,6 +40,7 @@ def verify_quotes(answer, hits):
 
 def answer_question(session, settings, user, question):
     from copilot.security import guard_question
+
     guard_question(question)
     hits = search_documents(session, settings, user.tenant, question, 8, user=user)
     if settings.generation_backend == "gemini":
@@ -57,7 +58,9 @@ def answer_question(session, settings, user, question):
             "verification": {**verification, "limitation": verification["limitations"]},
         }
     candidate = ModelAnswer(
-        quotes=[Quote(source_id=h["chunk_id"], text=h["excerpt"]) for h in hits[:3] if len(h["excerpt"]) >= 20]
+        quotes=[
+            Quote(source_id=h["chunk_id"], text=h["excerpt"]) for h in hits[:3] if len(h["excerpt"]) >= 20
+        ]
     )
     quotes, rejected = verify_quotes(candidate, hits)
     return {
